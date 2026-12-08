@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Node / JS
+node_modules/
+npm-debug.log*
+
+# Generated test/debug outputs
+frames/
+grid.png
+tsx_smoke.png
+preview.png
+
+# OS / Editor
+.DS_Store
+Thumbs.db

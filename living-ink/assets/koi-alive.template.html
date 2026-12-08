@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Koi, swimming in silence</title>
+<style>
+html,body{height:100%;margin:0;background:#fff}
+body{display:grid;place-items:center;overflow:hidden}
+canvas{display:block;touch-action:manipulation}
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="Fourteen ink-wash koi swimming slowly upward through ripples on white. They drift away from the cursor and rings spread where you click."></canvas>
+<script>/*__THREE__*/</script>
+<script>
+const TEX=/*__TEX__*/;
+const META=/*__META__*/;
+const W=META.W,H=META.H,MARG=150,PERIOD=H+2*MARG;                 // fish wrap around this band: fully off-screen at both ends
+const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const canvas=document.getElementById('c');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+renderer.setClearColor(0xffffff,1);
+const scene=new THREE.Scene();
+const cam=new THREE.OrthographicCamera(0,W,0,-H,-10,10);           // scene units = source pixels, world y = -pixel y
+const clamp=(x,a,b)=>Math.min(b,Math.max(a,x)),sstep=x=>{x=clamp(x,0,1);return x*x*(3-2*x)},mod=(a,n)=>((a%n)+n)%n;
+const NOISE=`float hh(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);return mix(mix(hh(i),hh(i+vec2(1,0)),f.x),mix(hh(i+vec2(0,1)),hh(i+vec2(1,1)),f.x),f.y);}`;
+
+/* ---------------- shaders ---------------- */
+const FISH_V=`
+uniform vec2 uHead,uDir,uC,uOff;uniform float uL,uPh,uAmp,uK,uYaw,uFin;varying vec2 vUv;varying vec2 vW;
+void main(){
+  vUv=uv;vec2 p=position.xy;vW=p;
+  float u=dot(p-uHead,uDir)/uL;                       // 0 at the nose .. 1 at the tail tip
+  vec2 perp=vec2(-uDir.y,uDir.x);
+  float lw=dot(p-uHead,perp);
+  float g=pow(smoothstep(0.0,1.0,clamp(u,0.0,1.25)),1.35);
+  float lat=uAmp*(0.14+g)*sin(uPh-uK*u);              // travelling body wave, strongest at the tail
+  float fin=smoothstep(6.0,15.0,abs(lw))*smoothstep(0.05,0.25,u)*(1.0-smoothstep(0.45,0.7,u));   // pectoral fins
+  p+=perp*lat;
+  p+=uDir*uFin*fin*sin(uPh*1.3+sign(lw)*1.4)+perp*uFin*0.45*fin*sin(uPh*1.3+sign(lw)*1.4+1.2);
+  vec2 q=p-uC;float c=cos(uYaw),s=sin(uYaw);p=uC+vec2(c*q.x-s*q.y,s*q.x+c*q.y)+uOff;
+  gl_Position=projectionMatrix*modelViewMatrix*vec4(p,0.0,1.0);
+}`;
+// ink bloom: each fish appears as if ink were spreading out from its middle
+const FISH_F=`varying vec2 vUv;varying vec2 vW;uniform sampler2D map;uniform float uA,uRev,uL;uniform vec2 uC;${NOISE}
+void main(){
+  vec4 t=texture2D(map,vUv);
+  float d=length(vW-uC)/(uL*0.55);
+  float nz=vn(vW*0.045)*0.65+vn(vW*0.11)*0.35;
+  float rev=smoothstep(0.0,0.62,uRev*1.95-d*0.85+(nz-0.5)*0.5);   // wide soft edge: the ink seeps outward instead of popping in
+  gl_FragColor=vec4(t.rgb,t.a*uA*rev);
+}`;
+// soft shadow: the same fish, blurred, pale blue-grey, drawn underneath and slightly offset
+const SHADOW_F=`varying vec2 vUv;varying vec2 vW;uniform sampler2D map;uniform float uA,uRev;uniform vec2 uTexel;
+void main(){
+  float a=0.0;
+  for(int i=-2;i<=2;i++)for(int j=-2;j<=2;j++){float w=1.0/(1.0+float(i*i+j*j));a+=w*texture2D(map,vUv+vec2(float(i),float(j))*uTexel).a;}
+  a/=4.9;
+  gl_FragColor=vec4(0.34,0.37,0.43,a*uA*smoothstep(0.55,1.0,uRev));
+}`;
+const RIP_V=`uniform vec2 uC;uniform float uS;varying vec2 vUv;
+void main(){vUv=uv;vec2 p=uC+(position.xy-uC)*uS;gl_Position=projectionMatrix*modelViewMatrix*vec4(p,0.0,1.0);}`;
+const FLAT_V='varying vec2 vUv;varying vec2 vP;void main(){vUv=uv;vP=position.xy;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}';
+const FRAG=`varying vec2 vUv;uniform sampler2D map;uniform float uA;void main(){vec4 t=texture2D(map,vUv);gl_FragColor=vec4(t.rgb,t.a*uA);}`;
+// new rings (click / tail): thin, slightly broken, flattened a little like the painted ones
+const RING_F=`varying vec2 vUv;varying vec2 vP;uniform float uR,uA,uSeed,uSize;
+void main(){
+  vec2 q=(vUv-0.5)*uSize;q.y*=1.18;
+  float d=length(q),ang=atan(q.y,q.x);
+  float wob=1.0+0.04*sin(ang*3.0+uSeed)+0.02*sin(ang*7.0+uSeed*2.0);
+  float r=uR*wob,w=1.5+uR*0.012;
+  float ring=exp(-pow((d-r)/w,2.0))+0.55*exp(-pow((d-r*0.74)/(w*1.1),2.0))+0.28*exp(-pow((d-r*0.52)/(w*1.2),2.0));
+  float broken=0.62+0.38*sin(ang*9.0+uSeed*3.0)*sin(ang*4.0+uSeed);
+  gl_FragColor=vec4(0.30,0.32,0.37,ring*broken*uA);
+}`;
+// very pale, slow, cool light patterns under the school (only a hint; the page stays white)
+const SHIMMER_F=`varying vec2 vUv;varying vec2 vP;uniform float uT,uA;
+void main(){
+  vec2 p=vec2(vP.x,-vP.y)/95.0;float t=uT;
+  float n1=sin(p.x*2.3+sin(p.y*1.7+t*0.30)*1.5+t*0.22);
+  float n2=sin(p.y*2.1+sin(p.x*1.9-t*0.26)*1.5-t*0.18);
+  float n3=sin((p.x+p.y)*1.6+sin(p.x*1.1+t*0.2)*1.8+t*0.15);
+  float v=1.0-abs(n1+n2+n3)/3.0*1.15;v=pow(max(v,0.0),7.0);
+  float y=-vP.y;
+  float mask=smoothstep(380.0,760.0,y)*(1.0-smoothstep(1180.0,1318.0,y))*smoothstep(30.0,160.0,vP.x)*(1.0-smoothstep(560.0,720.0,vP.x));
+  gl_FragColor=vec4(0.55,0.62,0.72,v*mask*uA);
+}`;
+
+/* ---------------- scene helpers ---------------- */
+const loader=new THREE.TextureLoader();let left=Object.keys(TEX).length;const tx={};
+for(const k in TEX)loader.load(TEX[k],t=>{t.minFilter=t.magFilter=THREE.LinearFilter;t.generateMipmaps=false;tx[k]=t;if(--left===0)build()});
+function plane(box,seg){const[x,y,w,h]=box;const g=new THREE.PlaneGeometry(w,h,seg,seg);g.translate(x+w/2,-(y+h/2),0);return g}
+function mesh(g,u,vs,fs,order){const m=new THREE.Mesh(g,new THREE.ShaderMaterial({uniforms:u,vertexShader:vs,fragmentShader:fs,transparent:true,depthTest:false,side:THREE.DoubleSide}));m.renderOrder=order;scene.add(m);return m}
+const rnd=(()=>{let s=7;return()=>(s=(s*16807)%2147483647)/2147483647})();      // seeded: every fish keeps the same personality on every load
+const V=(x,y)=>new THREE.Vector2(x,y);
+
+const fish=[],rips=[],rings=[],petals=[];let shimmerU;
+const ptr={x:-999,y:-999,active:false};                                // cursor / finger in scene pixels
+const RM=230;                                                           // max radius of a spreading ring
+
+function build(){
+  /* faint light shimmer, then the painted ripples */
+  shimmerU={uT:{value:0},uA:{value:0}};
+  mesh(new THREE.PlaneGeometry(W,H).translate(W/2,-H/2,0),shimmerU,FLAT_V,SHIMMER_F,1);
+  META.ripples.forEach(r=>{
+    for(let c=0;c<2;c++){
+      const u={map:{value:tx['ripple'+String(r.id).padStart(2,'0')]},uC:{value:V(r.c[0],-r.c[1])},uS:{value:1},uA:{value:1}};
+      mesh(plane(r.box,1),u,RIP_V,FRAG,5);
+      rips.push({u,copy:c,off:rnd(),T:8.5+rnd()*4,grow:0.05+Math.min(r.w,r.h)/4000});
+    }
+  });
+  /* pool of spreading rings (used by clicks/taps and by fish tails) */
+  for(let i=0;i<10;i++){
+    const u={uR:{value:0},uA:{value:0},uSeed:{value:0},uSize:{value:RM*2}};
+    const m=mesh(new THREE.PlaneGeometry(RM*2,RM*2),u,FLAT_V,RING_F,6);m.visible=false;
+    rings.push({u,m,on:false,t0:0,x:0,y:0,R:100,T:3,A:0.5});
+  }
+  /* fish: shadows under, fish on top; lighter (deeper) fish first */
+  const order=[...META.fish].sort((a,b)=>a.dark-b.dark);
+  order.forEach((f,i)=>addFish(f,i,{}));
+  // six late arrivals: copies of existing fish (some mirrored) that start below the frame and rise into view one by one
+  [4,9,1,12,7,14].forEach((id,j)=>{
+    const f=META.fish.find(q=>q.id===id);
+    addFish(f,order.length+j,{clone:true,mirror:j%2===0,startT:9+j*13,baseY:H+MARG-14+rnd()*8,xInit:110+rnd()*(W-220)});
+  });
+  /* two petals riding the surface */
+  const lg=new THREE.Shape();lg.moveTo(-1,0);lg.bezierCurveTo(-0.55,0.62,0.4,0.62,1,0);lg.bezierCurveTo(0.4,-0.5,-0.55,-0.6,-1,0);
+  const lgeo=new THREE.ShapeGeometry(lg),vgeo=new THREE.PlaneGeometry(1.7,0.07);
+  [{x:610,y:520,len:15},{x:70,y:1010,len:11}].forEach((d,i)=>{
+    const m=new THREE.Mesh(lgeo,new THREE.MeshBasicMaterial({color:0x6f6a68,transparent:true,opacity:0,depthTest:false,side:THREE.DoubleSide}));
+    const v=new THREE.Mesh(vgeo,new THREE.MeshBasicMaterial({color:0x3f3a38,transparent:true,opacity:0,depthTest:false,side:THREE.DoubleSide}));
+    m.add(v);m.renderOrder=7;scene.add(m);
+    petals.push({m,v,x:d.x,y:d.y,vx:-3,vy:-1,rot:0.5+i*1.9,rv:0,len:d.len,ph:rnd()*6.28,born:6+i*4});
+  });
+  size();
+  if(still){fish.forEach(s=>{s.u.uRev.value=1;s.wake=0});shimmerU.uA.value=0.034;frame(0);return}
+  bindPointer();
+  const clock=new THREE.Clock();renderer.setAnimationLoop(()=>frame(clock.getElapsedTime()));
+}
+
+
+function addFish(f0,i,opt){
+  const cx=f0.c[0],cy=f0.c[1],mir=!!opt.mirror,mx=x=>mir?2*cx-x:x;
+  const f=Object.assign({},f0,{head:[mx(f0.head[0]),f0.head[1]],tail:[mx(f0.tail[0]),f0.tail[1]],dir:[mir?-f0.dir[0]:f0.dir[0],f0.dir[1]]});
+  const geo=seg=>{const g=plane(f0.box,seg);if(mir){g.translate(-cx,0,0);g.scale(-1,1,1);g.translate(cx,0,0)}return g};   // mirrored copy: flip the plane about the fish's centre
+  const near=clamp((f.dark-14)/40,0,1);                                // darker ink = nearer the surface = a touch livelier
+  const tex=tx['fish'+String(f.id).padStart(2,'0')];
+  const u={map:{value:tex},uHead:{value:V(f.head[0],-f.head[1])},uDir:{value:V(f.dir[0],-f.dir[1])},uC:{value:V(cx,-cy)},uOff:{value:V()},
+    uL:{value:f.L},uPh:{value:0},uAmp:{value:0},uK:{value:2*Math.PI*(0.8+rnd()*0.25)},uYaw:{value:0},uFin:{value:0},uA:{value:1},uRev:{value:opt.clone?1:0}};
+  const us=Object.assign({},u,{uOff:{value:V()},uTexel:{value:V(2.2/f.box[2],2.2/f.box[3])},uA:{value:0.12+0.09*near}});   // shares phase/amp/yaw by reference
+  mesh(geo(28),us,FISH_V,SHADOW_F,8);
+  mesh(geo(28),u,FISH_V,FISH_F,20+i);
+  const baseY=opt.baseY!==undefined?opt.baseY:cy;
+  fish.push({f,u,us,near,clone:!!opt.clone,startT:opt.startT||0,baseY,
+    ph:rnd()*6.28,freq:0.22+0.14*near+rnd()*0.08,amp:f.L*(0.040+rnd()*0.018),wob:0.15+rnd()*0.2,wobF:0.17+rnd()*0.3,
+    envF:0.035+rnd()*0.04,envP:rnd()*6.28,yawA:0.016+rnd()*0.02,yawF:0.09+rnd()*0.12,yawP:rnd()*6.28,
+    dA:1.6+rnd()*1.8,dF:0.07+rnd()*0.1,dP:rnd()*6.28,lA:1.0+rnd()*1.4,lF:0.05+rnd()*0.08,lP:rnd()*6.28,
+    delay:opt.clone?0:1.0+i*0.30+rnd()*0.25,                    // ink-bloom order
+    speed:4.6+rnd()*2.9,scroll:0,wrapN:Math.floor((baseY+MARG)/PERIOD),xCur:opt.xInit!==undefined?opt.xInit-cx:0,
+    off:[0,0],vel:[0,0],yawK:0,yawV:0,flee:0,
+    nextTail:10+rnd()*14,cur:[cx,baseY],wake:0});
+}
+
+/* ---------------- interaction ---------------- */
+function toScene(e){const r=canvas.getBoundingClientRect();return[(e.clientX-r.left)/r.width*W,(e.clientY-r.top)/r.height*H]}
+function bindPointer(){
+  addEventListener('pointermove',e=>{const[x,y]=toScene(e);ptr.x=x;ptr.y=y;ptr.active=x>-40&&x<W+40&&y>-40&&y<H+40&&(e.pointerType!=='touch'||e.buttons>0)});
+  addEventListener('pointerdown',e=>{const[x,y]=toScene(e);if(x<0||x>W||y<0||y>H)return;ptr.x=x;ptr.y=y;ptr.active=e.pointerType!=='touch';tap(x,y)});
+  addEventListener('pointerup',e=>{if(e.pointerType==='touch')ptr.active=false});
+  document.addEventListener('mouseleave',()=>{ptr.active=false});
+}
+function spawnRing(x,y,R,A,T){
+  let r=rings.find(q=>!q.on)||rings.reduce((a,b)=>a.t0<b.t0?a:b);
+  Object.assign(r,{on:true,t0:tNow,x,y,R,A,T});r.m.position.set(x,-y,0);r.m.visible=true;r.u.uSeed.value=Math.random()*20;
+}
+// a click/tap: a ring spreads, and the fish nearby are startled a little: they glide away and turn
+function tap(x,y){
+  spawnRing(x,y,150,0.75,3.8);spawnRing(x,y,90,0.5,3.0);
+  for(const s of fish){
+    const dx=s.cur[0]-x,dy=s.cur[1]-y,d=Math.hypot(dx,dy);if(d>260||d<1)continue;
+    const k=1-d/260,aw=awayDir(s,dx/d,dy/d);
+    s.vel[0]+=aw[0]*120*k;s.vel[1]+=aw[1]*120*k;
+    const h=[-s.f.dir[0],-s.f.dir[1]];                              // heading = towards the nose
+    s.yawV+=clamp(-(h[0]*aw[1]-h[1]*aw[0]),-1,1)*1.7*k;              // turn away from the ripple (shader yaw is counter-clockwise)
+  }
+}
+// fish prefer to flee forwards or sideways rather than backwards
+function awayDir(s,ax,ay){
+  const h=[-s.f.dir[0],-s.f.dir[1]],al=ax*h[0]+ay*h[1];
+  if(al<0){ax-=h[0]*al*0.7;ay-=h[1]*al*0.7;const n=Math.hypot(ax,ay)||1;ax/=n;ay/=n}
+  return[ax,ay];
+}
+
+/* ---------------- animation ---------------- */
+let last=0,tNow=0;
+function frame(t){
+  tNow=t;const dt=still?0:Math.min(t-last,0.1);last=t;
+  const wakeRip=still?1:sstep((t-0.2)/2.5);
+  const gx=1.4*Math.sin(t*0.13)+0.6*Math.sin(t*0.31+1),gy=1.8*Math.sin(t*0.097+1.3);       // a faint shared current
+  const swimRamp=still?0:sstep((t-7)/10);                                                    // the school starts its slow upward swim after the bloom
+  shimmerU.uA.value=still?0.05:0.034*sstep((t-3)/6);shimmerU.uT.value=t;
+
+  for(const s of fish){
+    const u=s.u,f=s.f,d=f.dir,pr=[-d[1],d[0]];
+    const rev=(still||s.clone)?1:sstep((t-s.delay)/2.8);u.uRev.value=rev;
+    s.wake=still?0:(s.clone?1:sstep((t-s.delay-1.2)/3.0));                                   // swimming eases in as each fish blooms (late arrivals are already swimming)
+    const wake=s.wake;
+    /* endless swim: rise slowly, leave through the top, re-enter from below */
+    if(s.clone)s.scroll=still?0:Math.max(0,t-s.startT)*s.speed;else s.scroll+=dt*s.speed*swimRamp;
+    const n=Math.floor((s.baseY-s.scroll+MARG)/PERIOD);
+    if(n!==s.wrapN){s.wrapN=n;s.xCur=clamp((Math.random()-0.5)*260,90-f.c[0],W-90-f.c[0])}   // changes while fully off-screen
+    const sy=mod(s.baseY-s.scroll+MARG,PERIOD)-MARG-f.c[1];
+    /* cursor: gentle flee, then a slow regroup */
+    let ax=0,ay=0;
+    if(ptr.active&&wake>0.5){
+      const dx=s.cur[0]-ptr.x,dy=s.cur[1]-ptr.y,dd=Math.hypot(dx,dy),R=150;
+      if(dd<R&&dd>1){const k=1-dd/R,aw=awayDir(s,dx/dd,dy/dd);ax+=aw[0]*230*k*k;ay+=aw[1]*230*k*k}
+    }
+    ax-=s.off[0]*0.25;ay-=s.off[1]*0.25;                                                     // spring back: slow regroup
+    s.vel[0]+=ax*dt;s.vel[1]+=ay*dt;const damp=Math.exp(-dt*1.6);s.vel[0]*=damp;s.vel[1]*=damp;
+    s.off[0]=clamp(s.off[0]+s.vel[0]*dt,-90,90);s.off[1]=clamp(s.off[1]+s.vel[1]*dt,-90,90);
+    const spd=Math.hypot(s.vel[0],s.vel[1]),boost=1+0.9*clamp(spd/70,0,1);                   // swim a little harder while fleeing
+    // turn towards where it is gliding, within limits; plus the startle kick
+    const h=[-d[0],-d[1]],vx=s.vel[0]/(spd||1),vy=s.vel[1]/(spd||1);
+    const delta=Math.atan2(h[0]*vy-h[1]*vx,h[0]*vx+h[1]*vy);
+    const yawFlee=-clamp(delta,-0.45,0.45)*sstep(spd/30)*0.8;
+    s.yawV+=(-6*s.yawK-3.2*s.yawV)*dt;s.yawK=clamp(s.yawK+s.yawV*dt,-0.35,0.35);
+    s.flee+=(yawFlee-s.flee)*Math.min(1,dt*2.5);
+
+    const k=1+s.wob*Math.sin(t*s.wobF+s.ph)+s.wob*0.5*Math.sin(t*s.wobF*2.3+s.ph*1.7);
+    s.ph+=dt*Math.PI*2*s.freq*k*boost;                                                      // integrated phase: tempo drifts instead of looping
+    const env=0.4+0.6*(0.5+0.5*Math.sin(t*s.envF*6.283+s.envP));                              // each fish sometimes nearly glides
+    u.uPh.value=s.ph;u.uAmp.value=s.amp*env*wake*(1+0.35*(boost-1));u.uFin.value=1.9*env*wake;
+    u.uYaw.value=s.yawA*Math.sin(t*s.yawF+s.yawP)*wake+s.yawK+s.flee;
+    const along=(s.dA*Math.sin(t*s.dF+s.dP)+0.7*Math.sin(s.ph*2-0.6)*env)*wake;
+    const side=s.lA*Math.sin(t*s.lF+s.lP)*wake;
+    const ox=gx*wake+d[0]*along+pr[0]*side+s.xCur+s.off[0],oy=gy*wake+d[1]*along+pr[1]*side+sy+s.off[1];
+    u.uOff.value.set(ox,-oy);
+    s.cur[0]=f.c[0]+ox;s.cur[1]=f.c[1]+oy;
+    // shadow follows the same body, shifted down-right (nearer fish = a little further from their shadow)
+    s.us.uOff.value.set(ox+8+7*s.near,-(oy+13+9*s.near));
+    s.us.uRev.value=rev;
+    /* now and then a fish touches the surface at its snout or tail */
+    if(!still&&t>s.nextTail&&rev>0.95&&s.cur[1]>60&&s.cur[1]<H-60){
+      const pt=Math.random()<0.5?f.head:f.tail;
+      spawnRing(pt[0]+ox,pt[1]+oy,34+Math.random()*22,0.5,3.2);s.nextTail=t+10+Math.random()*16;
+    }
+  }
+
+  /* painted ripples keep spreading and fading */
+  for(const r of rips){
+    const p=((t/r.T)+r.copy*0.5+r.off)%1;
+    r.u.uS.value=1+(p-0.5)*r.grow*2*wakeRip;
+    r.u.uA.value=still?1:(0.15+0.85*Math.pow(Math.sin(Math.PI*p),1.1))*0.95*wakeRip;
+  }
+  /* new rings */
+  for(const r of rings){
+    if(!r.on)continue;const p=(t-r.t0)/r.T;
+    if(p>=1){r.on=false;r.m.visible=false;continue}
+    r.u.uR.value=r.R*(1-Math.pow(1-p,2));
+    r.u.uA.value=r.A*Math.pow(1-p,1.25)*sstep(p*10);
+  }
+  /* petals: drift with the current, get nudged when a ring passes, and sail around the fish */
+  for(const q of petals){
+    const vis=still?1:sstep((t-q.born)/3);
+    q.vx+=(-3.4+1.2*Math.sin(t*0.21+q.ph)-q.vx)*Math.min(1,dt*0.6);q.vy+=(-1.0+0.9*Math.sin(t*0.17+q.ph*2)-q.vy)*Math.min(1,dt*0.6);
+    for(const r of rings){
+      if(!r.on)continue;const dx=q.x-r.x,dy=q.y-r.y,dd=Math.hypot(dx,dy)||1,R=r.u.uR.value;
+      const s2=Math.exp(-Math.pow((dd-R)/18,2))*r.u.uA.value;
+      q.vx+=dx/dd*s2*90*dt;q.vy+=dy/dd*s2*90*dt;q.rv+=s2*(dx>0?1:-1)*2.2*dt;                   // the ring pushes and turns it
+    }
+    for(const s of fish){const dx=q.x-s.cur[0],dy=q.y-s.cur[1],dd=Math.hypot(dx,dy);if(dd<60&&dd>1){const k=1-dd/60;q.vx+=dx/dd*k*30*dt;q.vy+=dy/dd*k*30*dt}}
+    q.rv*=Math.exp(-dt*0.8);q.rv+=Math.sin(t*0.4+q.ph)*0.01*dt;q.rot+=q.rv*dt+0.03*dt;
+    q.x+=q.vx*dt;q.y+=q.vy*dt;
+    if(q.x<-40||q.y<-40){q.x=W+30;q.y=300+Math.random()*(H-500);q.born=t+Math.random()*8;q.vx=-3;q.vy=-1}
+    q.m.position.set(q.x,-q.y,0);q.m.rotation.z=-q.rot;q.m.scale.set(q.len,q.len*0.5,1);
+    const o=0.62*vis*sstep((t-q.born)/3)*clamp((q.x+30)/80,0,1);q.m.material.opacity=o;q.v.material.opacity=o*0.9;
+  }
+  renderer.render(scene,cam);
+}
+function size(){
+  const w=Math.min(innerWidth,innerHeight*W/H),h=w*H/W;
+  renderer.setPixelRatio(Math.min(devicePixelRatio||1,2.5));renderer.setSize(w,h,false);canvas.style.width=w+'px';canvas.style.height=h+'px';
+}
+addEventListener('resize',()=>{size();if(still)frame(0)});
+</script>
+</body>
+</html>

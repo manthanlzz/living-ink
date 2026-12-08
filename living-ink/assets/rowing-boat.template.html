@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rowing boat</title>
+<style>
+html,body{height:100%;margin:0;background:#fff}
+body{display:grid;place-items:center;overflow:hidden}
+canvas{width:min(96vw,1000px);display:block}
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="A man rowing a small boat on gently moving water"></canvas>
+<script>/*__THREE__*/</script>
+<script>
+const IMG={hull:"data:image/png;base64,__HULL__",water:"data:image/png;base64,__WATER__",rower:"data:image/png;base64,__ROWER__"};
+const W0=451,H0=190,SEAM=109,PAD=26,VW=W0+PAD*2,VH=H0+PAD*2;
+const LOCK_L=[144,77],TIP_L=[6,107],LOCK_R=[294,72],TIP_R=[444,100]; // crop px (y down)
+const HIP=[245,55],HAND=[230,46],PIVOT=[218,SEAM];
+const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const canvas=document.getElementById('c');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true,alpha:false});
+renderer.setClearColor(0xffffff,1);
+const scene=new THREE.Scene();
+const cam=new THREE.OrthographicCamera(0,VW,0,-VH,-10,10);
+const Y=y=>-y; // y-down pixel space -> three's y-up
+
+const uni={uTime:{value:0},uBob:{value:0}};
+function inkMat(tex,wave){
+  return new THREE.ShaderMaterial({
+    transparent:true,depthTest:false,side:THREE.DoubleSide,
+    uniforms:Object.assign({map:{value:tex},uWave:{value:wave?1:0}},uni),
+    vertexShader:'varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}',
+    fragmentShader:`varying vec2 vUv;uniform sampler2D map;uniform float uTime,uBob,uWave;
+    void main(){
+      vec2 uv=vUv;
+      if(uWave>0.5){
+        float r=(1.0-uv.y)*${H0}.0, x=uv.x*${W0}.0;
+        float d=clamp((r-${SEAM}.0)/${H0-SEAM}.0,0.0,1.0);
+        float amp=0.4+d*1.5;
+        float sx=(sin(r*0.5-uTime*2.4)*1.5+sin(r*0.21+uTime*1.3)*1.1)*amp;
+        float sy=sin(x*0.07+uTime*1.7)*0.9*d+uBob*(1.0-d*0.6);
+        uv.x-=sx/${W0}.0; uv.y+=sy/${H0}.0;
+      }
+      float a=texture2D(map,uv).a;
+      a=smoothstep(0.32,0.62,a);
+      gl_FragColor=vec4(0.0,0.0,0.0,a);
+    }`
+  });
+}
+function plane(tex,wave){
+  // full-crop plane whose top-left sits at the group's origin
+  const m=new THREE.Mesh(new THREE.PlaneGeometry(W0,H0),inkMat(tex,wave));
+  m.position.set(W0/2,-H0/2,0);return m;
+}
+function seg(w){ // unit-length thin quad, stretched by update()
+  const m=new THREE.Mesh(new THREE.PlaneGeometry(1,1),new THREE.MeshBasicMaterial({color:0x000000,depthTest:false,side:THREE.DoubleSide}));
+  m.userData.w=w;return m;
+}
+function setSeg(m,a,b){
+  const dx=b[0]-a[0],dy=b[1]-a[1],len=Math.hypot(dx,dy);
+  m.position.set((a[0]+b[0])/2,Y((a[1]+b[1])/2),1);
+  m.rotation.z=Math.atan2(-dy,dx);
+  m.scale.set(len,m.userData.w,1);
+}
+function ripple(){
+  const m=new THREE.Mesh(new THREE.RingGeometry(9,11,48),new THREE.MeshBasicMaterial({color:0x000000,transparent:true,depthTest:false,side:THREE.DoubleSide}));
+  return m;
+}
+const rot=(p,o,a)=>{const c=Math.cos(a),s=Math.sin(a),dx=p[0]-o[0],dy=p[1]-o[1];return[o[0]+dx*c-dy*s,o[1]+dx*s+dy*c]};
+
+const lens=new THREE.Shape();lens.moveTo(-.5,0);lens.quadraticCurveTo(0,.9,.5,0);lens.quadraticCurveTo(0,-.9,-.5,0);
+const lensGeo=new THREE.ShapeGeometry(lens);
+const leaf=new THREE.Shape();leaf.moveTo(0,0);leaf.bezierCurveTo(.2,.55,.7,.5,1,.1);leaf.lineTo(1,-.1);leaf.bezierCurveTo(.7,-.5,.2,-.55,0,0);
+const leafGeo=new THREE.ShapeGeometry(leaf);
+function blade(){const m=new THREE.Mesh(leafGeo,new THREE.MeshBasicMaterial({color:0x000000,depthTest:false,side:THREE.DoubleSide}));m.position.z=1;return m}
+function setBlade(m,tip,lock){m.position.set(tip[0],Y(tip[1]),1);m.rotation.z=Math.atan2(-(lock[1]-tip[1]),lock[0]-tip[0]);m.scale.set(17,4.4,1)}
+// ripples drifting on the surface
+const dashes=Array.from({length:14},(_,i)=>{
+  const m=new THREE.Mesh(lensGeo,new THREE.MeshBasicMaterial({color:0x000000,transparent:true,depthTest:false}));
+  scene.add(m);
+  return{m,x:Math.random()*VW,y:SEAM+PAD+6+Math.random()*(H0-SEAM),len:8+Math.random()*14,sp:4+Math.random()*7,ph:Math.random()*6.28};
+});
+const rings=[0,1,2,3].map(()=>{const r=ripple();scene.add(r);return r});
+
+const waterG=new THREE.Group(),boatG=new THREE.Group(),rowerG=new THREE.Group();
+scene.add(waterG,boatG);
+const oarL1=seg(2.6),oarL2=seg(2.6),oarR=seg(2.6),bladeL=blade(),bladeR=blade();
+let ready=0;
+const loader=new THREE.TextureLoader();
+function tex(src,cb){loader.load(src,t=>{t.minFilter=t.magFilter=THREE.LinearFilter;t.generateMipmaps=false;cb(t);if(++ready===3)start()})}
+tex(IMG.water,t=>{waterG.add(plane(t,true))});
+tex(IMG.hull,t=>{boatG.add(plane(t,false))});
+tex(IMG.rower,t=>{const p=plane(t,false);p.position.x-=HIP[0];p.position.y+=Y(HIP[1])*-1; // pivot at hips
+  p.position.set(W0/2-HIP[0],-H0/2+HIP[1],0);rowerG.position.set(HIP[0],Y(HIP[1]),0);rowerG.add(p)});
+boatG.add(oarL1,oarL2,oarR,bladeL,bladeR,rowerG);
+
+function size(){
+  const w=canvas.clientWidth,h=w*VH/VW;
+  renderer.setPixelRatio(Math.min(devicePixelRatio||1,3));
+  renderer.setSize(w,h,false);canvas.style.height=h+'px';
+}
+const STROKE=3.2; // seconds per stroke
+function frame(t){
+  const ph=t*Math.PI*2/STROKE;
+  // drive: lean forward (reach) -> lean back (pull); drive phase is quicker than recovery
+  const k=Math.sin(ph)+0.25*Math.sin(2*ph-0.6);
+  const lean=k*(k>0?0.24:0.32), slide=k*3.5;
+  const bob=Math.sin(t*1.3)*1.8+Math.sin(t*2.1)*0.6+Math.sin(ph)*0.5;
+  const roll=Math.sin(t*0.9)*0.016;
+  const sway=Math.sin(t*0.4)*9+Math.sin(ph-0.8)*1.6; // gentle surge with each stroke
+  uni.uTime.value=t;uni.uBob.value=bob;
+
+  waterG.position.set(PAD+sway,Y(PAD*0)-PAD,0);
+  boatG.position.set(PAD+PIVOT[0]+sway,-PAD+Y(PIVOT[1]+bob),0);
+  boatG.rotation.z=-roll;
+  boatG.children.forEach(c=>{if(c.geometry&&c.geometry.type==='PlaneGeometry'&&c.userData.w===undefined&&c.parent===boatG)c.position.set(W0/2-PIVOT[0],-H0/2+PIVOT[1],0)});
+
+  // rower leans about the hips, hands follow
+  rowerG.position.set(HIP[0]-PIVOT[0]+slide,Y(HIP[1])+PIVOT[1],0);
+  rowerG.rotation.z=-lean;
+  const hand=rot([HAND[0]+slide,HAND[1]],[HIP[0]+slide,HIP[1]],lean);
+  // oars (boat-local px, y down, relative to pivot)
+  const L=(p)=>[p[0]-PIVOT[0],p[1]-PIVOT[1]];
+  const lk=L(LOCK_L),h=L(hand);
+  const restDir=Math.atan2(HAND[1]-LOCK_L[1],HAND[0]-LOCK_L[0]);
+  const dir=Math.atan2(h[1]-lk[1],h[0]-lk[0]);
+  const d=(dir-restDir)*3.0; // amplified blade sweep
+  const tipL=rot(L(TIP_L),lk,d);
+  setSeg(oarL1,tipL,lk);setSeg(oarL2,lk,h);
+  const rk=L(LOCK_R);
+  const tipR=rot(L(TIP_R),rk,-d);setSeg(oarR,rk,tipR);setBlade(bladeL,tipL,lk);setBlade(bladeR,tipR,rk);
+
+  // blade ripples: ring grows when a blade is down
+  const tips=[[tipL[0],tipL[1]],rot(L(TIP_R),rk,-d)];
+  rings.forEach((r,i)=>{
+    const side=i%2,p=((t/STROKE*1+(i>>1)*0.5)%1);
+    const tp=tips[side];
+    const down=Math.max(0,Math.min(1,Math.sin(ph)+0.35));
+    const s=0.25+p*1.0;
+    r.position.set(boatG.position.x+tp[0]*Math.cos(-roll)+0, 0,0);
+    r.position.y=-PAD+Y(PIVOT[1]+bob+tp[1]+ (side? 3:4));
+    r.scale.set(s*0.9,s*0.22,1);
+    r.material.opacity=(1-p)*down*0.9;
+  });
+  dashes.forEach(d=>{
+    const x=((d.x+t*d.sp)%VW),e=Math.min(x,VW-x)/(VW*0.12);
+    d.m.position.set(x+d.len/2,Y(d.y)+Math.sin(t*1.6+d.ph)*1,0.5);
+    d.m.scale.set(d.len,2.6,1);
+    d.m.material.opacity=Math.max(0,Math.min(1,e))*(0.35+0.3*Math.sin(t*1.4+d.ph));
+  });
+  renderer.render(scene,cam);
+}
+function start(){
+  size();
+  if(still){frame(0);return}
+  const clock=new THREE.Clock();
+  renderer.setAnimationLoop(()=>frame(clock.getElapsedTime()));
+}
+addEventListener('resize',()=>{size();if(still)frame(0)});
+</script>
+</body>
+</html>
